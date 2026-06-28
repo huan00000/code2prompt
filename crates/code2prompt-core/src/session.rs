@@ -2,17 +2,55 @@
 //! It allows you to load codebase data, Git info, and render prompts using a template.
 
 use anyhow::{Context, Result};
+use serde::Serialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use crate::analysis::CodebaseAnalysis;
 use crate::configuration::Code2PromptConfig;
+use crate::entity_map::FileCodeMap;
 use crate::git::{get_git_diff, get_git_diff_between_branches, get_git_log};
-use crate::path::{label, traverse_directory};
+use crate::path::{FileEntry, display_name, traverse_directory, wrap_code_block};
 use crate::selection::SelectionEngine;
 use crate::template::{OutputFormat, handlebars_setup, render_template};
 use crate::tokenizer::{TokenizerType, count_tokens};
 
-/// Represents a live session that holds stateful data about the user's codebase,
-/// including which files have been added or removed, or other data that evolves over time.
+/// Main orchestrator for code prompt generation workflows.
+/// 
+/// Combines configuration, file processing, and template rendering into
+/// a cohesive session. Maintains state during processing and coordinates
+/// between filtering logic, codebase analysis, and output generation.
+/// 
+/// This struct acts as the high-level controller that binds together:
+/// - Static Configuration ([`Code2PromptConfig`])
+/// - Filtering Logic ([`SelectionEngine`])
+/// - Codebase Data ([`SessionData`])
+/// 
+/// # Example
+/// 
+/// ```rust
+/// use code2prompt_core::configuration::Code2PromptConfig;
+/// use code2prompt_core::session::Code2PromptSession;
+/// 
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// // Create a temporary directory for testing
+/// let temp_dir = std::env::temp_dir().join("code2prompt_test");
+/// std::fs::create_dir_all(&temp_dir)?;
+/// std::fs::write(temp_dir.join("test.rs"), "fn main() {}")?;
+/// 
+/// let config = Code2PromptConfig::builder()
+///     .path(&temp_dir)
+///     .build()?;
+/// let mut session = Code2PromptSession::new(config);
+/// let output = session.generate_prompt()?;
+/// println!("Generated {} tokens", output.token_count);
+/// 
+/// // Cleanup
+/// std::fs::remove_dir_all(&temp_dir).ok();
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct Code2PromptSession {
     pub config: Code2PromptConfig,
@@ -21,19 +59,53 @@ pub struct Code2PromptSession {
 }
 
 /// Represents the collected data about the code (tree + files) and optional Git info.
-/// The session loads these pieces separately, so you can manage them step by step.
+/// It acts as a "Single Source of Truth" and persists throughout the session.
 #[derive(Debug, Default, Clone)]
 pub struct SessionData {
+    pub absolute_code_path: Option<String>,
     pub source_tree: Option<String>,
-    pub files: Option<serde_json::Value>,
+    pub files: Option<Arc<Vec<FileEntry>>>,
     pub stats: Option<serde_json::Value>,
     pub git_diff: Option<String>,
     pub git_diff_branch: Option<String>,
     pub git_log_branch: Option<String>,
 }
 
+/// Represents a transient, zero-copy data view for template rendering
+/// Created on-the-fly, it borrows references (`&'a`) from `SessionData` to avoid cloning heavy file content.
+#[derive(Serialize)]
+pub struct TemplateContext<'a> {
+    pub absolute_code_path: &'a str,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_tree: &'a Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<&'a [FileEntry]>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_diff: &'a Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_diff_branch: &'a Option<String>,
+
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git_log_branch: &'a Option<String>,
+
+    /// Top-level entity-level code map: one entry per file that has extracted
+    /// entities. Present only when the `entity-map` feature is enabled and the
+    /// user opted in. Per-file entities are also available via `files[].entities`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code_map: Option<Vec<FileCodeMap>>,
+
+    #[serde(flatten)]
+    pub user_variables: &'a HashMap<String, String>,
+
+    pub no_codeblock: bool,
+}
+
 /// Encapsulates the final rendered prompt and some metadata
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RenderedPrompt {
     pub prompt: String,
     pub directory_name: String,
@@ -43,11 +115,36 @@ pub struct RenderedPrompt {
 }
 
 impl Code2PromptSession {
-    /// Creates a new session with SelectionEngine for pattern-based and user-driven file selection
+    /// Create new session with configuration and selection engine.
+    /// 
+    /// Initializes a session with the provided configuration and creates
+    /// a selection engine for pattern-based and user-driven file filtering.
+    /// The project path is taken from the configuration.
+    /// 
+    /// # Example
+    /// 
+    /// ```rust
+    /// use code2prompt_core::configuration::Code2PromptConfig;
+    /// use code2prompt_core::session::Code2PromptSession;
+    /// 
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Use current directory for testing
+    /// let current_dir = std::env::current_dir()?;
+    /// 
+    /// let config = Code2PromptConfig::builder()
+    ///     .path(&current_dir)
+    ///     .include_patterns(vec!["**/*.rs".to_string()])
+    ///     .build()?;
+    /// 
+    /// let session = Code2PromptSession::new(config);
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn new(config: Code2PromptConfig) -> Self {
         let selection_engine = SelectionEngine::new(
             config.include_patterns.clone(),
             config.exclude_patterns.clone(),
+            config.deselected,
         );
 
         Self {
@@ -57,13 +154,6 @@ impl Code2PromptSession {
         }
     }
 
-    /// Initialize selections based on patterns (for CLI usage like `code2prompt . -i "*.rs"`)
-    pub fn initialize_from_patterns(&mut self) -> Result<()> {
-        // This ensures that when TUI starts, files matching patterns are already "selected"
-        // The SelectionEngine will handle this automatically through pattern matching
-        Ok(())
-    }
-
     /// Add pattern and recreate SelectionEngine
     pub fn add_include_pattern(&mut self, pattern: String) -> &mut Self {
         self.config.include_patterns.push(pattern);
@@ -71,6 +161,7 @@ impl Code2PromptSession {
         self.selection_engine = SelectionEngine::new(
             self.config.include_patterns.clone(),
             self.config.exclude_patterns.clone(),
+            self.config.deselected,
         );
         self
     }
@@ -81,6 +172,7 @@ impl Code2PromptSession {
         self.selection_engine = SelectionEngine::new(
             self.config.include_patterns.clone(),
             self.config.exclude_patterns.clone(),
+            self.config.deselected,
         );
         self
     }
@@ -156,13 +248,22 @@ impl Code2PromptSession {
         self.selection_engine.has_user_actions()
     }
 
+    /// Set deselected by default and update selection engine
+    pub fn set_deselected(&mut self, value: bool) -> &mut Self {
+        self.config.deselected = value;
+        self.selection_engine.set_deselected_by_default(value);
+        self
+    }
+
     /// Loads the codebase data (source tree and file list) into the session.
     pub fn load_codebase(&mut self) -> Result<()> {
-        let (tree, files_json) = traverse_directory(&self.config, Some(&mut self.selection_engine))
+        let (tree, files) = traverse_directory(&self.config, Some(&mut self.selection_engine))
             .with_context(|| "Failed to traverse directory")?;
 
+        // Store absolute_code_path as Single Source of Truth
+        self.data.absolute_code_path = Some(display_name(&self.config.path));
         self.data.source_tree = Some(tree);
-        self.data.files = Some(serde_json::Value::Array(files_json));
+        self.data.files = Some(Arc::new(files));
 
         Ok(())
     }
@@ -192,33 +293,81 @@ impl Code2PromptSession {
         Ok(())
     }
 
-    /// Constructs a JSON object that merges the session data and your config’s path label.
-    pub fn build_template_data(&self) -> serde_json::Value {
-        let mut data = serde_json::json!({
-            "absolute_code_path": label(&self.config.path),
-            "source_tree": self.data.source_tree,
-            "files": self.data.files,
-            "git_diff": self.data.git_diff,
-            "git_diff_branch": self.data.git_diff_branch,
-            "git_log_branch": self.data.git_log_branch
-        });
-
-        // Add user-defined variables to the template data
-        if !self.config.user_variables.is_empty()
-            && let Some(obj) = data.as_object_mut()
-        {
-            for (key, value) in &self.config.user_variables {
-                obj.insert(key.clone(), serde_json::Value::String(value.clone()));
-            }
-        }
-
-        data
+    /// Builds the top-level `code_map` aggregate from the loaded files, including
+    /// only files that have extracted entities. Returns `None` when no file has
+    /// any (e.g. entity extraction was disabled), so the template variable is
+    /// simply absent rather than empty.
+    fn build_code_map(&self) -> Option<Vec<FileCodeMap>> {
+        let files = self.data.files.as_deref()?;
+        let map: Vec<FileCodeMap> = files
+            .iter()
+            .filter(|f| !f.entities.is_empty())
+            .map(|f| FileCodeMap {
+                path: f.path.clone(),
+                entities: f.entities.clone(),
+            })
+            .collect();
+        (!map.is_empty()).then_some(map)
     }
 
-    /// Renders the final prompt given a template-data JSON object. Returns both
-    /// the rendered prompt and the token count information. The session
-    /// does not do any printing or user prompting — that’s up to the caller.
-    pub fn render_prompt(&self, template_data: &serde_json::Value) -> Result<RenderedPrompt> {
+    /// Constructs a zero-copy template context for rendering.
+    pub fn build_template_data(&self) -> TemplateContext<'_> {
+        TemplateContext {
+            absolute_code_path: self.data.absolute_code_path.as_deref().unwrap_or("unknown"),
+            source_tree: &self.data.source_tree,
+            files: self.data.files.as_deref().map(|v| v.as_slice()),
+            git_diff: &self.data.git_diff,
+            git_diff_branch: &self.data.git_diff_branch,
+            git_log_branch: &self.data.git_log_branch,
+            code_map: self.build_code_map(),
+            user_variables: &self.config.user_variables,
+            no_codeblock: self.config.no_codeblock,
+        }
+    }
+
+    /// Create a "raw" (intrinsic) analysis of the loaded codebase
+    ///
+    /// This analysis uses the sum of per-file token counts (Σ FileEntry.token_count)
+    /// without including template structural overhead.
+    ///
+    /// **Use case**: Before prompt generation, for cost estimation, or for
+    /// pure codebase statistics exploration (e.g., in TUI Statistics tab).
+    ///
+    /// # Returns
+    ///
+    /// * `Option<CodebaseAnalysis>` - Analysis facade if files are loaded, None otherwise
+    pub fn raw_analysis(&self) -> Option<CodebaseAnalysis<'_>> {
+        self.data.files.as_ref().map(|files| {
+            let raw_token_sum: usize = files.iter().map(|f| f.token_count).sum();
+            CodebaseAnalysis::new(files.as_slice(), raw_token_sum)
+        })
+    }
+
+    /// Create a "contextual" (post-generation) analysis based on a rendered prompt
+    ///
+    /// This analysis uses the token count from a RenderedPrompt, which includes
+    /// both file content tokens AND template structural overhead (tree, git info, etc.).
+    ///
+    /// **Use case**: After `generate_prompt()`, when you need analysis in the context
+    /// of the actual rendered output (e.g., token map showing real percentages).
+    ///
+    /// # Arguments
+    ///
+    /// * `prompt` - A RenderedPrompt containing the contextual token count
+    ///
+    /// # Returns
+    ///
+    /// * `Option<CodebaseAnalysis>` - Analysis facade if files are loaded, None otherwise
+    pub fn contextual_analysis(&self, prompt: &RenderedPrompt) -> Option<CodebaseAnalysis<'_>> {
+        self.data
+            .files
+            .as_ref()
+            .map(|files| CodebaseAnalysis::new(files.as_slice(), prompt.token_count))
+    }
+
+    /// Renders the final prompt given a template context. Returns both
+    /// the rendered prompt and the token count information.
+    pub fn render_prompt(&self, template_context: &TemplateContext) -> Result<RenderedPrompt> {
         // ~~~ Template selection ~~~
         let mut template_str = self.config.template_str.clone();
         let mut template_name = self.config.template_name.clone();
@@ -237,28 +386,20 @@ impl Code2PromptSession {
 
         // ~~~ Rendering ~~~
         let handlebars = handlebars_setup(&template_str, &template_name)?;
-        let template_content = render_template(&handlebars, &template_name, template_data)?;
+        let template_content = render_template(&handlebars, &template_name, template_context)?;
 
         // ~~~ Informations ~~~
         let tokenizer_type: TokenizerType = self.config.encoding;
-        let token_count = count_tokens(&template_content, &tokenizer_type);
+        // Always use the cached calculation: Σ(FileTokens) + TemplateOverhead
+        let token_count = self.calculate_token_count_from_cache(&tokenizer_type);
+
         let model_info = tokenizer_type.description();
-        let directory_name = label(&self.config.path);
+        let directory_name = template_context.absolute_code_path.to_string();
         let files: Vec<String> = self
             .data
             .files
             .as_ref()
-            .and_then(|files_json| files_json.as_array())
-            .map(|files| {
-                files
-                    .iter()
-                    .filter_map(|file| {
-                        file.get("path")
-                            .and_then(|p| p.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .collect()
-            })
+            .map(|files| files.iter().map(|file| file.path.clone()).collect())
             .unwrap_or_default();
 
         // ~~~ Final output format ~~~
@@ -270,6 +411,7 @@ impl Code2PromptSession {
                     "token_count": token_count,
                     "model_info": model_info,
                     "files": files.clone(),
+                    "code_map": self.build_code_map(),
                 });
                 serde_json::to_string_pretty(&json_data)?
             }
@@ -285,6 +427,218 @@ impl Code2PromptSession {
         })
     }
 
+    /// Calculate exact token count using cached per-file token counts + skeleton rendering
+    ///
+    /// This method provides precise token counting by:
+    /// 1. Summing the cached per-file token counts (from actual content tokenized in parallel)
+    /// 2. Rendering a "skeleton" template with empty file contents to get structural tokens
+    /// 3. Adding them together for an exact count
+    ///
+    /// This approach avoids re-tokenizing the entire rendered output (sequential bottleneck).
+    ///
+    /// # Arguments
+    ///
+    /// * `tokenizer_type` - The tokenizer to use for tokenization
+    ///
+    /// # Returns
+    ///
+    /// * `usize` - The exact total token count
+    fn calculate_token_count_from_cache(&self, tokenizer_type: &TokenizerType) -> usize {
+        // Sum up cached per-file token counts (tokens from actual file content)
+        let files_token_count: usize = self
+            .data
+            .files
+            .as_ref()
+            .map(|files| files.iter().map(|file| file.token_count).sum())
+            .unwrap_or(0);
+
+        // Calculate exact structural/template overhead using skeleton rendering
+        let structural_tokens = self.calculate_structural_tokens(tokenizer_type);
+
+        files_token_count + structural_tokens
+    }
+
+    /// Calculate structural tokens by rendering a skeleton template
+    ///
+    /// Creates FileEntry "skeletons" with empty code blocks but same structure,
+    /// renders the template, and counts tokens. This gives us the exact token count
+    /// for everything except the actual file content (tree, headers, wrappers, git info).
+    ///
+    /// # Arguments
+    ///
+    /// * `tokenizer_type` - The tokenizer to use for counting
+    ///
+    /// # Returns
+    ///
+    /// * `usize` - The number of structural tokens
+    fn calculate_structural_tokens(&self, tokenizer_type: &TokenizerType) -> usize {
+        // Create skeleton file entries (empty code, but same structure/metadata)
+        let skeleton_files: Option<Vec<FileEntry>> = self.data.files.as_ref().map(|files| {
+            files
+                .iter()
+                .map(|file| {
+                    // Create empty code block with same wrapping structure
+                    let empty_code_block = wrap_code_block("", self.config.line_numbers);
+
+                    FileEntry {
+                        path: file.path.clone(),
+                        extension: file.extension.clone(),
+                        code: empty_code_block,
+                        token_count: 0, // Not used in skeleton
+                        metadata: file.metadata,
+                        mod_time: file.mod_time,
+                        // Keep entities so the code map is counted in the
+                        // structural token total.
+                        entities: file.entities.clone(),
+                    }
+                })
+                .collect()
+        });
+
+        // Build skeleton template context (same structure, but with empty file contents)
+        let skeleton_context = TemplateContext {
+            absolute_code_path: self.data.absolute_code_path.as_deref().unwrap_or("unknown"),
+            source_tree: &self.data.source_tree,
+            files: skeleton_files.as_deref(),
+            git_diff: &self.data.git_diff,
+            git_diff_branch: &self.data.git_diff_branch,
+            git_log_branch: &self.data.git_log_branch,
+            code_map: self.build_code_map(),
+            user_variables: &self.config.user_variables,
+            no_codeblock: self.config.no_codeblock,
+        };
+
+        // Render skeleton template
+        let template_str = if self.config.template_str.is_empty() {
+            match self.config.output_format {
+                OutputFormat::Markdown => include_str!("./default_template_md.hbs").to_string(),
+                OutputFormat::Xml | OutputFormat::Json => {
+                    include_str!("./default_template_xml.hbs").to_string()
+                }
+            }
+        } else {
+            self.config.template_str.clone()
+        };
+
+        let template_name = if self.config.template_name.is_empty() {
+            match self.config.output_format {
+                OutputFormat::Markdown => "markdown".to_string(),
+                OutputFormat::Xml | OutputFormat::Json => "xml".to_string(),
+            }
+        } else {
+            self.config.template_name.clone()
+        };
+
+        // Render and count tokens
+        match handlebars_setup(&template_str, &template_name) {
+            Ok(handlebars) => {
+                match render_template(&handlebars, &template_name, &skeleton_context) {
+                    Ok(skeleton_rendered) => count_tokens(&skeleton_rendered, tokenizer_type),
+                    Err(_) => {
+                        // Fallback to simple estimation if rendering fails
+                        self.fallback_structural_estimate(tokenizer_type)
+                    }
+                }
+            }
+            Err(_) => {
+                // Fallback to simple estimation if handlebars setup fails
+                self.fallback_structural_estimate(tokenizer_type)
+            }
+        }
+    }
+
+    /// Fallback estimation when skeleton rendering fails
+    ///
+    /// Uses a simple heuristic based on tree/git sizes as a safety net.
+    ///
+    /// # Arguments
+    ///
+    /// * `tokenizer_type` - The tokenizer to use
+    ///
+    /// # Returns
+    ///
+    /// * `usize` - Estimated structural tokens
+    fn fallback_structural_estimate(&self, tokenizer_type: &TokenizerType) -> usize {
+        let mut total_chars = 0;
+
+        if let Some(tree) = &self.data.source_tree {
+            total_chars += tree.len();
+        }
+        if let Some(diff) = &self.data.git_diff {
+            total_chars += diff.len();
+        }
+        if let Some(diff_branch) = &self.data.git_diff_branch {
+            total_chars += diff_branch.len();
+        }
+        if let Some(log_branch) = &self.data.git_log_branch {
+            total_chars += log_branch.len();
+        }
+
+        // Simple approximation: ~4 chars per token + buffer for headers
+        let estimated = (total_chars / 4) + 100;
+
+        // For better accuracy on smaller sizes, actually tokenize
+        if total_chars < 10000 {
+            let combined = format!(
+                "{}{}{}{}",
+                self.data.source_tree.as_deref().unwrap_or(""),
+                self.data.git_diff.as_deref().unwrap_or(""),
+                self.data.git_diff_branch.as_deref().unwrap_or(""),
+                self.data.git_log_branch.as_deref().unwrap_or("")
+            );
+            count_tokens(&combined, tokenizer_type)
+        } else {
+            estimated
+        }
+    }
+
+    /// Process all files and generate final prompt output.
+    /// 
+    /// Orchestrates the complete workflow by loading codebase data, applying
+    /// filters, processing Git information if enabled, and rendering using
+    /// the specified template. This is the main entry point for generating
+    /// prompts from configured projects.
+    /// 
+    /// # Returns
+    /// 
+    /// [`RenderedPrompt`] containing generated content, metadata, and token counts.
+    /// 
+    /// # Errors
+    /// 
+    /// Returns error if:
+    /// - Project path is not accessible
+    /// - File processing fails
+    /// - Template rendering fails
+    /// - Git operations fail (when enabled)
+    /// 
+    /// # Example
+    /// 
+    /// ```rust
+    /// use code2prompt_core::configuration::Code2PromptConfig;
+    /// use code2prompt_core::session::Code2PromptSession;
+    /// 
+    /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// // Create a temporary directory for testing
+    /// let temp_dir = std::env::temp_dir().join("code2prompt_generate_test");
+    /// std::fs::create_dir_all(&temp_dir)?;
+    /// std::fs::write(temp_dir.join("test.rs"), "fn main() { println!(\"Hello world!\"); }")?;
+    /// 
+    /// let config = Code2PromptConfig::builder()
+    ///     .path(&temp_dir)
+    ///     .diff_enabled(false) // Disable git diff for test
+    ///     .build()?;
+    /// 
+    /// let mut session = Code2PromptSession::new(config);
+    /// let output = session.generate_prompt()?;
+    /// 
+    /// println!("Generated prompt with {} tokens", output.token_count);
+    /// println!("Processed {} files", output.files.len());
+    /// 
+    /// // Cleanup
+    /// std::fs::remove_dir_all(&temp_dir).ok();
+    /// # Ok(())
+    /// # }
+    /// ```
     pub fn generate_prompt(&mut self) -> Result<RenderedPrompt> {
         self.load_codebase()?;
 

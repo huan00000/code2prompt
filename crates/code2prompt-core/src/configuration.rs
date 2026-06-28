@@ -10,9 +10,24 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-/// A stateless configuration object describing all the preferences and filters
-/// applied when generating a code prompt. It does not store any mutable data,
-/// so it can be cloned freely or shared across multiple sessions.
+/// Configuration object defining preferences and filters for code prompt generation.
+/// 
+/// This stateless object can be cloned freely and shared across multiple sessions.
+/// Use `Code2PromptConfigBuilder` for construction with validation.
+/// 
+/// # Example
+/// ```
+/// use code2prompt_core::configuration::Code2PromptConfig;
+/// 
+/// let config = Code2PromptConfig::builder()
+///     .hidden(true)
+///     .build()
+///     .unwrap();
+/// ```
+///
+/// 
+/// # Errors
+/// `build()` returns `ConfigError` if validation fails.
 #[derive(Debug, Clone, Default, Builder)]
 #[builder(setter(into), default)]
 pub struct Code2PromptConfig {
@@ -20,88 +35,89 @@ pub struct Code2PromptConfig {
     pub path: PathBuf,
 
     /// List of glob-like patterns to include.
-    #[builder(default)]
     pub include_patterns: Vec<String>,
 
     /// List of glob-like patterns to exclude.
-    #[builder(default)]
     pub exclude_patterns: Vec<String>,
 
     /// If true, code lines will be numbered in the output.
-    #[builder(default)]
     pub line_numbers: bool,
 
     /// If true, paths in the output will be absolute instead of relative.
-    #[builder(default)]
     pub absolute_path: bool,
 
     /// If true, code2prompt will generate a full directory tree, ignoring include/exclude rules.
-    #[builder(default)]
     pub full_directory_tree: bool,
 
     /// If true, code blocks will not be wrapped in Markdown fences (```).
-    #[builder(default)]
     pub no_codeblock: bool,
 
     /// If true, symbolic links will be followed during traversal.
-    #[builder(default)]
     pub follow_symlinks: bool,
 
-    /// If true, hidden files and directories will be included.
-    #[builder(default)]
+    /// If true, extract an entity-level code map (functions, classes, ...) for
+    /// each file via sem-core, exposed to templates as `FileEntry.entities` and a
+    /// top-level `code_map`. Requires the `entity-map` build feature; without it
+    /// this flag has no effect.
+    ///
+    /// Default: `false`
+    pub entity_map: bool,
+
+    /// Include hidden files and directories in processing.
+    /// 
+    /// Default: `false`
     pub hidden: bool,
 
     /// If true, .gitignore rules will be ignored.
-    #[builder(default)]
     pub no_ignore: bool,
 
     /// Defines the sorting method for files.
-    #[builder(default)]
     pub sort_method: Option<FileSortMethod>,
 
     /// Determines the output format of the final prompt.
-    #[builder(default)]
     pub output_format: OutputFormat,
 
-    /// An optional custom Handlebars template string.
-    #[builder(default)]
+    /// Set custom template content for prompt generation.
+    /// 
+    /// Overrides default template. Template must be valid Handlebars format.
+    /// 
+    /// # Errors
+    /// Returns error during `build()` if template syntax is invalid.
     pub custom_template: Option<String>,
 
     /// The tokenizer encoding to use for counting tokens.
-    #[builder(default)]
     pub encoding: TokenizerType,
 
     /// The counting format to use for token counting.
-    #[builder(default)]
     pub token_format: TokenFormat,
 
     /// If true, the git diff between HEAD and index will be included.
-    #[builder(default)]
     pub diff_enabled: bool,
 
     /// If set, contains two branch names for which code2prompt will generate a git diff.
-    #[builder(default)]
     pub diff_branches: Option<(String, String)>,
 
     /// If set, contains two branch names for which code2prompt will retrieve the git log.
-    #[builder(default)]
     pub log_branches: Option<(String, String)>,
 
     /// The name of the template used.
-    #[builder(default)]
     pub template_name: String,
 
     /// The template string itself.
-    #[builder(default)]
     pub template_str: String,
 
     /// Extra template data
-    #[builder(default)]
     pub user_variables: HashMap<String, String>,
 
-    /// If true, token counting will be performed for each file (for token map display)
-    #[builder(default)]
+    /// If true, detailed token map breakdown will be displayed in output.
+    ///
+    /// Note: Token counting always happens internally for performance optimization
+    /// (parallelized during file I/O). This flag only controls whether the breakdown
+    /// is shown to users in the final output.
     pub token_map_enabled: bool,
+
+    /// If true, starts with all files deselected.
+    pub deselected: bool,
 }
 
 impl Code2PromptConfig {
@@ -122,66 +138,52 @@ pub enum OutputDestination {
 
 /// TOML configuration structure that can be serialized/deserialized
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct TomlConfig {
     /// Default output behavior: "stdout", "clipboard", or "file"
-    #[serde(default)]
     pub default_output: OutputDestination,
 
     /// Path to the codebase directory
-    #[serde(default)]
     pub path: Option<String>,
 
     /// Patterns to include
-    #[serde(default)]
     pub include_patterns: Vec<String>,
 
     /// Patterns to exclude
-    #[serde(default)]
     pub exclude_patterns: Vec<String>,
 
     /// Display options
-    #[serde(default)]
     pub line_numbers: bool,
-    #[serde(default)]
     pub absolute_path: bool,
-    #[serde(default)]
     pub full_directory_tree: bool,
 
     /// Output format
-    #[serde(default)]
-    pub output_format: Option<String>,
+    pub output_format: Option<OutputFormat>,
 
     /// Sort method
-    #[serde(default)]
-    pub sort_method: Option<String>,
+    pub sort_method: Option<FileSortMethod>,
 
     /// Tokenizer settings
-    #[serde(default)]
-    pub encoding: Option<String>,
-    #[serde(default)]
-    pub token_format: Option<String>,
+    pub encoding: Option<TokenizerType>,
+    pub token_format: Option<TokenFormat>,
 
     /// Git settings
-    #[serde(default)]
     pub diff_enabled: bool,
-    #[serde(default)]
     pub diff_branches: Option<Vec<String>>,
-    #[serde(default)]
     pub log_branches: Option<Vec<String>>,
 
     /// Template settings
-    #[serde(default)]
     pub template_name: Option<String>,
-    #[serde(default)]
     pub template_str: Option<String>,
 
     /// User variables
-    #[serde(default)]
     pub user_variables: HashMap<String, String>,
 
     /// Token map
-    #[serde(default)]
     pub token_map_enabled: bool,
+
+    /// Initial selection state
+    pub deselected: bool,
 }
 
 impl TomlConfig {
@@ -210,29 +212,13 @@ impl TomlConfig {
             .absolute_path(self.absolute_path)
             .full_directory_tree(self.full_directory_tree);
 
-        if let Some(output_format) = &self.output_format
-            && let Ok(format) = output_format.parse::<OutputFormat>()
-        {
-            builder.output_format(format);
-        }
+        builder.output_format(self.output_format.unwrap_or_default());
 
-        if let Some(sort_method) = &self.sort_method
-            && let Ok(method) = sort_method.parse::<FileSortMethod>()
-        {
-            builder.sort_method(Some(method));
-        }
+        builder.sort_method(self.sort_method);
 
-        if let Some(encoding) = &self.encoding
-            && let Ok(tokenizer) = encoding.parse::<TokenizerType>()
-        {
-            builder.encoding(tokenizer);
-        }
+        builder.encoding(self.encoding.unwrap_or_default());
 
-        if let Some(token_format) = &self.token_format
-            && let Ok(format) = token_format.parse::<TokenFormat>()
-        {
-            builder.token_format(format);
-        }
+        builder.token_format(self.token_format.unwrap_or_default());
 
         builder.diff_enabled(self.diff_enabled);
 
@@ -258,7 +244,8 @@ impl TomlConfig {
 
         builder
             .user_variables(self.user_variables.clone())
-            .token_map_enabled(self.token_map_enabled);
+            .token_map_enabled(self.token_map_enabled)
+            .deselected(self.deselected);
 
         builder.build().unwrap_or_default()
     }
@@ -274,10 +261,10 @@ pub fn export_config_to_toml(config: &Code2PromptConfig) -> Result<String, toml:
         line_numbers: config.line_numbers,
         absolute_path: config.absolute_path,
         full_directory_tree: config.full_directory_tree,
-        output_format: Some(config.output_format.to_string()),
-        sort_method: config.sort_method.as_ref().map(|s| s.to_string()),
-        encoding: Some(config.encoding.to_string()),
-        token_format: Some(config.token_format.to_string()),
+        output_format: Some(config.output_format),
+        sort_method: config.sort_method,
+        encoding: Some(config.encoding),
+        token_format: Some(config.token_format),
         diff_enabled: config.diff_enabled,
         diff_branches: config
             .diff_branches
@@ -299,6 +286,7 @@ pub fn export_config_to_toml(config: &Code2PromptConfig) -> Result<String, toml:
         },
         user_variables: config.user_variables.clone(),
         token_map_enabled: config.token_map_enabled,
+        deselected: config.deselected,
     };
 
     toml_config.to_string()

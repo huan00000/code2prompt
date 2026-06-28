@@ -5,7 +5,8 @@
 
 mod common;
 
-use assert_cmd::Command;
+use code2prompt_core::sort::FileSortMethod;
+use code2prompt_core::template::OutputFormat;
 use common::*;
 use predicates::prelude::*;
 use predicates::str::contains;
@@ -52,10 +53,16 @@ author = "ODAncona"
     assert!(config.line_numbers);
     assert!(!config.absolute_path);
     assert!(!config.full_directory_tree);
-    assert_eq!(config.output_format, Some("markdown".to_string()));
-    assert_eq!(config.sort_method, Some("name_asc".to_string()));
-    assert_eq!(config.encoding, Some("cl100k".to_string()));
-    assert_eq!(config.token_format, Some("format".to_string()));
+    assert_eq!(config.output_format, Some(OutputFormat::Markdown));
+    assert_eq!(config.sort_method, Some(FileSortMethod::NameAsc));
+    assert_eq!(
+        config.encoding,
+        Some(code2prompt_core::tokenizer::TokenizerType::Cl100kBase)
+    );
+    assert_eq!(
+        config.token_format,
+        Some(code2prompt_core::tokenizer::TokenFormat::Format)
+    );
     assert!(config.diff_enabled);
     assert_eq!(
         config.diff_branches,
@@ -135,7 +142,7 @@ fn test_unix_style_default_stdout() {
     fs::write(temp_dir.path().join("test.py"), "print('Hello, World!')")
         .expect("Should write test file");
 
-    let mut cmd = Command::cargo_bin("code2prompt").expect("Failed to find code2prompt binary");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("code2prompt");
     let temp_path = temp_dir.path().to_path_buf();
     cmd.arg(&temp_path)
         .assert()
@@ -152,8 +159,9 @@ fn test_unix_style_default_stdout() {
 fn test_clipboard_flag() {
     let test_env = StdoutTestEnv::new();
 
-    let mut cmd = Command::cargo_bin("code2prompt").expect("Failed to find code2prompt binary");
-    cmd.arg(test_env.path())
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("code2prompt");
+    cmd.current_dir(test_env.path())
+        .arg(".")
         .arg("-c") // New clipboard flag
         .assert()
         .success()
@@ -177,7 +185,7 @@ exclude_patterns = ["*.py"]
     fs::write(temp_dir.path().join("test.py"), "print('Hello')").expect("Should write test file");
 
     // CLI args should override config - include .py files despite config
-    let mut cmd = Command::cargo_bin("code2prompt").expect("Failed to find code2prompt binary");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("code2prompt");
     cmd.current_dir(temp_dir.path())
         .arg(".")
         .arg("-i")
@@ -204,7 +212,7 @@ default_output = "stdout"
     fs::write(temp_dir.path().join("test.txt"), "content").expect("Should write test file");
 
     // Run with the temp directory as argument and set current directory for the command
-    let mut cmd = Command::cargo_bin("code2prompt").expect("Failed to find code2prompt binary");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("code2prompt");
     cmd.current_dir(temp_dir.path())
         .arg(".")
         .assert()
@@ -220,7 +228,7 @@ fn test_default_config_message() {
 
     // Run with the temp directory as argument and set current directory for the command
     // No config file exists, so it should use default configuration
-    let mut cmd = Command::cargo_bin("code2prompt").expect("Failed to find code2prompt binary");
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("code2prompt");
     cmd.current_dir(temp_dir.path())
         .arg(".")
         .assert()
@@ -233,8 +241,9 @@ fn test_default_config_message() {
 fn test_cli_args_message() {
     let test_env = StdoutTestEnv::new();
 
-    let mut cmd = Command::cargo_bin("code2prompt").expect("Failed to find code2prompt binary");
-    cmd.arg(test_env.path())
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("code2prompt");
+    cmd.current_dir(test_env.path())
+        .arg(".")
         .arg("-i")
         .arg("*.py")
         .assert()

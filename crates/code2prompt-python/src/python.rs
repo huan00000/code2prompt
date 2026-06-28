@@ -8,7 +8,7 @@ use code2prompt_core::sort::FileSortMethod;
 use code2prompt_core::template::OutputFormat;
 use code2prompt_core::tokenizer::{TokenFormat, TokenizerType};
 
-#[pyclass]
+#[pyclass(from_py_object)]
 #[derive(Clone)]
 struct PyCode2PromptSession {
     inner: Code2PromptSession,
@@ -224,7 +224,6 @@ impl PyCode2PromptSession {
     fn with_token_encoding(&mut self, encoding: &str) -> PyResult<Py<Self>> {
         let mut config = self.inner.config.clone();
         match encoding.to_lowercase().as_str() {
-            "gpt2" => config.encoding = TokenizerType::Gpt2,
             "cl100k" => config.encoding = TokenizerType::Cl100kBase,
             "o200k" => config.encoding = TokenizerType::O200kBase,
             "p50k" => config.encoding = TokenizerType::P50kBase,

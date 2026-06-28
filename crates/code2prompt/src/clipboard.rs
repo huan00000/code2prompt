@@ -1,31 +1,7 @@
+//! Clipboard management for Code2Prompt
+//!
+//! This module handles copying generated prompts to the system clipboard, with special handling for Linux platforms where clipboard content is tied to the owning process. On Linux, a background daemon process is spawned to maintain clipboard content after the main application exits. On other platforms, a simple one-shot copy operation is performed.
 use anyhow::{Context, Result};
-use log::info;
-
-#[cfg(not(target_os = "linux"))]
-/// Copies the provided text to the system clipboard.
-///
-/// This is a simple, one-shot copy operation suitable for non-Linux platforms
-/// or scenarios where maintaining the clipboard content is not required.
-///
-/// # Arguments
-///
-/// * `text` - The text content to be copied.
-///
-/// # Returns
-///
-/// * `Result<()>` - Returns Ok on success, or an error if the clipboard could not be accessed.
-pub fn copy_text_to_clipboard(rendered: &str) -> Result<()> {
-    use arboard::Clipboard;
-    match Clipboard::new() {
-        Ok(mut clipboard) => {
-            clipboard
-                .set_text(rendered.to_string())
-                .context("Failed to copy to clipboard")?;
-            Ok(())
-        }
-        Err(e) => Err(anyhow::anyhow!("Failed to initialize clipboard: {}", e)),
-    }
-}
 
 #[cfg(target_os = "linux")]
 /// Entry point for the clipboard daemon process on Linux.
@@ -71,7 +47,6 @@ pub fn serve_clipboard_daemon() -> Result<()> {
 /// # Arguments
 ///
 /// * `text` - The text to be served by the daemon process.
-/// * `quiet` - If true, suppresses output messages to the console.
 ///
 /// # Returns
 ///
@@ -79,6 +54,7 @@ pub fn serve_clipboard_daemon() -> Result<()> {
 ///   or an error if the process could not be launched or written to.
 pub fn spawn_clipboard_daemon(content: &str) -> Result<()> {
     use std::process::{Command, Stdio};
+    use log::info;
 
     // ~~~ Setting up the command to run the daemon ~~~
     let current_exe: std::path::PathBuf =
@@ -96,25 +72,59 @@ pub fn spawn_clipboard_daemon(content: &str) -> Result<()> {
         .context("Failed to launch clipboard daemon process")?;
 
     // ~~~ Write the content to the daemon's standard input ~~~
-    if let Some(mut stdin) = child.stdin.take() {
-        use std::io::Write;
-        stdin
-            .write_all(content.as_bytes())
-            .context("Failed to write content to clipboard daemon process")?;
-    }
+    use std::io::Write;
+    let mut stdin = child
+        .stdin
+        .take()
+        .context("Failed to acquire stdin pipe for clipboard daemon process")?;
+    stdin
+        .write_all(content.as_bytes())
+        .context("Failed to write content to clipboard daemon process")?;
     info!("Clipboard daemon launched successfully");
 
     Ok(())
 }
 
-/// Copy text to clipboard
+#[cfg(target_os = "linux")]
+/// Copies the provided text to the system clipboard.
+///
+/// This is a cross-platform function that abstracts away the platform-specific details of clipboard management.
+///
+/// # Arguments
+///
+/// * `text` - The text content to be copied.
+///
+/// # Returns
+///
+/// * `Result<()>` - Returns Ok on success, or an error if the clipboard could not be accessed.
 pub fn copy_to_clipboard(text: &str) -> Result<()> {
-    #[cfg(target_os = "linux")]
     {
         spawn_clipboard_daemon(text)
     }
-    #[cfg(not(target_os = "linux"))]
-    {
-        copy_text_to_clipboard(text)
+}
+
+#[cfg(not(target_os = "linux"))]
+/// Copies the provided text to the system clipboard.
+///
+/// This is a simple, one-shot copy operation suitable for non-Linux platforms
+/// or scenarios where maintaining the clipboard content is not required.
+///
+/// # Arguments
+///
+/// * `text` - The text content to be copied.
+///
+/// # Returns
+///
+/// * `Result<()>` - Returns Ok on success, or an error if the clipboard could not be accessed.
+pub fn copy_to_clipboard(text: &str) -> Result<()> {
+    use arboard::Clipboard;
+    match Clipboard::new() {
+        Ok(mut clipboard) => {
+            clipboard
+                .set_text(text.to_string())
+                .context("Failed to copy to clipboard")?;
+            Ok(())
+        }
+        Err(e) => Err(anyhow::anyhow!("Failed to initialize clipboard: {}", e)),
     }
 }
